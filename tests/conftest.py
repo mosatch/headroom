@@ -7,8 +7,13 @@ import os
 import sys
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+# litellm fetches its model-cost map from raw.githubusercontent.com on import
+# unless told to use the copy bundled in the wheel; tests must not reach out.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
+import atexit
 import json
+import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +22,16 @@ from unittest.mock import Mock
 import pytest
 
 from tests._skip_helpers import external_model_skip_reason
+
+# Modules resolve paths such as ``headroom.ccr.mcp_server.SHARED_STATS_FILE``
+# (``session_stats.jsonl``) at import time, and ``maybe_check_async`` writes
+# ``update_check.json`` from a thread that can outlive its test. Both run outside
+# the per-test and per-session fixtures, so point the whole process at a scratch
+# workspace before any headroom module is imported; the fixtures below layer
+# their own directories on top of it.
+_PROCESS_WORKSPACE = tempfile.mkdtemp(prefix="headroom-pytest-workspace-")
+os.environ["HEADROOM_WORKSPACE_DIR"] = os.path.join(_PROCESS_WORKSPACE, ".headroom")
+atexit.register(shutil.rmtree, _PROCESS_WORKSPACE, ignore_errors=True)
 
 
 @pytest.fixture
@@ -48,6 +63,21 @@ def gemini_request():
         },
         receive,
     )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_upstream_resolver(monkeypatch):
+    """Give each test its own upstream-name memory and an unbound client.
+
+    Tests stub ``getaddrinfo`` per name, so an answer remembered by one test
+    must not decide a check in the next.
+    """
+    from headroom.proxy import upstream_guard
+
+    monkeypatch.setattr(upstream_guard, "_RESOLVER", upstream_guard._Resolver())
+    token = upstream_guard._UPSTREAM_CLIENT.set(upstream_guard._INTERNAL_CLIENT)
+    yield
+    upstream_guard._UPSTREAM_CLIENT.reset(token)
 
 
 @pytest.fixture(autouse=True)
@@ -110,8 +140,58 @@ def _skip_proxy_port_preflight_unless_exercised(
     monkeypatch.setattr(proxy, "_refuse_busy_port", lambda *args, **kwargs: None)
 
 
+# Credentials the Copilot code reads from the environment (copilot_quota.py,
+# copilot_auth.py). Any test that enters the proxy lifespan starts the Copilot
+# quota poller, which sends such a token to api.github.com; a developer's real
+# GITHUB_TOKEN must never be used by a test. A test that needs one sets it with
+# monkeypatch.setenv, which runs after this fixture.
+_COPILOT_TOKEN_ENV_VARS = (
+    "GITHUB_COPILOT_GITHUB_TOKEN",
+    "GITHUB_COPILOT_TOKEN",
+    "COPILOT_GITHUB_TOKEN",
+    "GITHUB_COPILOT_API_TOKEN",
+    "GITHUB_COPILOT_API_TOKEN_EXPIRES_AT",
+    "GITHUB_COPILOT_REFRESH_OAUTH_TOKEN",
+    "COPILOT_PROVIDER_BEARER_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+)
+
+
 @pytest.fixture(autouse=True)
-def _scrub_developer_headroom_env(monkeypatch, tmp_path, tmp_path_factory):
+def _scrub_developer_copilot_tokens(monkeypatch):
+    for key in _COPILOT_TOKEN_ENV_VARS:
+        monkeypatch.delenv(key, raising=False)
+
+
+# The CCR retrieval store defaults to the developer's ~/.headroom/ccr_store.db (or
+# an exported HEADROOM_CCR_SQLITE_PATH), and reset_compression_store() empties
+# it, wiping a live proxy's entries. The global store outlives a single test and
+# module-scoped fixtures (a proxy polling /stats) can open it before any
+# function-scoped fixture runs, so point it at one temp file for the whole
+# session, set before every other fixture.
+@pytest.fixture(scope="session", autouse=True)
+def _ccr_store_path(tmp_path_factory):
+    path = str(tmp_path_factory.mktemp("ccr-store") / "ccr_store.db")
+    with pytest.MonkeyPatch.context() as session_patch:
+        session_patch.setenv("HEADROOM_CCR_SQLITE_PATH", path)
+        yield path
+
+
+# Module- and session-scoped fixtures (a proxy kept alive for a whole file) start
+# before any function-scoped fixture, so the workspace root they write logs and
+# caches under is redirected for the whole session too; every test then gets its
+# own below.
+@pytest.fixture(scope="session", autouse=True)
+def _session_workspace_dir(tmp_path_factory):
+    path = str(tmp_path_factory.mktemp("session-workspace") / ".headroom")
+    with pytest.MonkeyPatch.context() as session_patch:
+        session_patch.setenv("HEADROOM_WORKSPACE_DIR", path)
+        yield path
+
+
+@pytest.fixture(autouse=True)
+def _scrub_developer_headroom_env(monkeypatch, tmp_path, tmp_path_factory, _ccr_store_path):
     for key in list(os.environ):
         if key.startswith("HEADROOM_"):
             monkeypatch.delenv(key, raising=False)
@@ -125,6 +205,15 @@ def _scrub_developer_headroom_env(monkeypatch, tmp_path, tmp_path_factory):
     # which tests assert stays empty when nothing is persisted.
     cache_dir = tmp_path_factory.mktemp("compression-cache")
     monkeypatch.setenv("HEADROOM_COMPRESSION_CACHE_PATH", str(cache_dir / "compression_cache.db"))
+    # Everything else the proxy and CLI write (logs/, savings_events.jsonl,
+    # subscription_state.json, ...) resolves under the workspace root; a test
+    # that asserts a default path computes it from headroom.paths, which follows
+    # this variable. A test that needs the real default deletes it itself.
+    monkeypatch.setenv(
+        "HEADROOM_WORKSPACE_DIR", str(tmp_path_factory.mktemp("workspace") / ".headroom")
+    )
+    # The scrub just deleted the session CCR store path; put it back.
+    monkeypatch.setenv("HEADROOM_CCR_SQLITE_PATH", _ccr_store_path)
     # The scrub also deletes the HEADROOM_HARD_WATCHDOG_SECS=0 opt-out CI sets
     # (#3845), so every test that enters the proxy lifespan armed the 90s
     # production watchdog inside pytest; it hard-exits the process with code 1
@@ -202,6 +291,23 @@ def _reset_copilot_routing_flag():
     reset_request_routed_to_copilot()
     yield
     reset_request_routed_to_copilot()
+
+
+# Copilot identity-header defaults read the developer's installed VS Code
+# Copilot Chat extension (cached per process). Point discovery at no install so
+# the header assertions do not depend on the machine running the suite.
+@pytest.fixture(autouse=True)
+def _no_installed_copilot_chat(monkeypatch):
+    try:
+        from headroom import copilot_auth
+    except ModuleNotFoundError:
+        yield
+        return
+
+    monkeypatch.setattr(copilot_auth, "_vscode_extension_roots", lambda: ())
+    copilot_auth._installed_copilot_chat_identity.cache_clear()
+    yield
+    copilot_auth._installed_copilot_chat_identity.cache_clear()
 
 
 # `savings_tracker._resolve_litellm_model` is an `lru_cache`d, module-global,

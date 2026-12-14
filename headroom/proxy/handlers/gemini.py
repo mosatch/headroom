@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 from headroom.agent_savings import proxy_pipeline_kwargs
 from headroom.copilot_auth import build_copilot_upstream_url
+from headroom.log_safety import safe_id
 from headroom.proxy.auth_mode import classify_client
 from headroom.proxy.compression_decision import CompressionDecision
 from headroom.proxy.handlers._failure_logging import log_request_failure
@@ -108,6 +109,17 @@ class GeminiHandlerMixin:
             session_id, "gemini", messages=messages
         )
         return tracker, tracker.get_frozen_message_count()
+
+    @staticmethod
+    def _gemini_conversation_key(tracker) -> str | None:  # noqa: ANN001
+        """Lineage under which a Gemini turn's ``tokens_saved`` is a running total.
+
+        The client re-sends the raw ``contents`` every turn, so the
+        whole-transcript diff repeats every earlier removal; the outcome
+        funnel differences it per lineage (#5069).
+        """
+        savings_key = getattr(tracker, "savings_key", None)
+        return f"gemini:{savings_key}" if isinstance(savings_key, str) else None
 
     def _is_cloudcode_antigravity_request(
         self, body: dict[str, Any], headers: dict[str, str]
@@ -397,6 +409,28 @@ class GeminiHandlerMixin:
 
         return contents, system_instruction
 
+    async def _enforce_request_rate_limit(
+        self, request: Request, headers: dict[str, str], provider_name: str
+    ) -> None:
+        """Raise HTTP 429 when the caller is over the request rate limit.
+
+        One identity rule for every provider
+        (headroom/proxy/rate_limit_identity.py).
+        """
+        if not self.rate_limiter:
+            return
+        from fastapi import HTTPException
+
+        allowed, wait_seconds = await self.rate_limiter.check_request(
+            rate_limit_identity(request, headers)
+        )
+        if not allowed:
+            await self.metrics.record_rate_limited(provider=provider_name, source="headroom")
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limited. Retry after {wait_seconds:.1f}s",
+            )
+
     async def handle_gemini_generate_content(
         self,
         request: Request,
@@ -493,17 +527,7 @@ class GeminiHandlerMixin:
             stripped_count=_pre_strip_count_gem,
             request_id=request_id,
         )
-        # Rate limiting: one identity rule for every provider
-        # (headroom/proxy/rate_limit_identity.py).
-        if self.rate_limiter:
-            rate_key = rate_limit_identity(request, headers)
-            allowed, wait_seconds = await self.rate_limiter.check_request(rate_key)
-            if not allowed:
-                await self.metrics.record_rate_limited(provider=provider_name, source="headroom")
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"Rate limited. Retry after {wait_seconds:.1f}s",
-                )
+        await self._enforce_request_rate_limit(request, headers, provider_name)
 
         # Budget check
         cost_tracker = self.cost_tracker
@@ -524,7 +548,9 @@ class GeminiHandlerMixin:
                     ":generateContent", ":streamGenerateContent"
                 )
             passthrough_base = upstream_base_url or self.GEMINI_API_URL
-            passthrough_url = build_copilot_upstream_url(passthrough_base, passthrough_path)
+            passthrough_url = build_copilot_upstream_url(
+                passthrough_base, passthrough_path, openai_compatible=False
+            )
             if is_streaming:
                 passthrough_url = _stream_url(passthrough_url)
             elif request.url.query:
@@ -626,7 +652,9 @@ class GeminiHandlerMixin:
                 ":streamGenerateContent"
             )
             if upstream_base_url:
-                url = build_copilot_upstream_url(upstream_base_url, request.url.path)
+                url = build_copilot_upstream_url(
+                    upstream_base_url, request.url.path, openai_compatible=False
+                )
                 if is_streaming:
                     url = url.replace(":generateContent", ":streamGenerateContent")
                 if request.url.query:
@@ -723,7 +751,9 @@ class GeminiHandlerMixin:
         tokenizer, original_tokens = await self._count_tokens_offloaded(model, messages)
 
         if self.rate_limiter:
-            allowed, wait_seconds = await self.rate_limiter.check_tokens(rate_key, original_tokens)
+            allowed, wait_seconds = await self.rate_limiter.check_tokens(
+                rate_limit_identity(request, headers), original_tokens
+            )
             if not allowed:
                 await self.metrics.record_rate_limited(provider=provider_name)
                 raise HTTPException(
@@ -762,6 +792,9 @@ class GeminiHandlerMixin:
                     lambda: self.openai_pipeline.apply(
                         messages=messages,
                         model=model,
+                        # The handler's ruler: the replay recount below and
+                        # the inflation guard compare against it (#5037).
+                        token_counter=tokenizer,
                         model_limit=context_limit,
                         context=extract_user_query(messages),
                         frozen_message_count=gemini_frozen_count,
@@ -808,6 +841,10 @@ class GeminiHandlerMixin:
                 optimized_tokens = _final.tokens
 
         tokens_saved = original_tokens - optimized_tokens
+        # None on a bypassed turn: its 0 is not the running total. A failed
+        # compression still replays the frozen prefix, so its diff is.
+        conversation_key = self._gemini_conversation_key(gemini_prefix_tracker)
+        conversation_tokens_saved = max(0, tokens_saved) if _decision.should_compress else None
         optimization_latency = (time.time() - start_time) * 1000
 
         # Memory: inject context for Gemini requests.
@@ -962,7 +999,9 @@ class GeminiHandlerMixin:
         # routes use the request's full path under the Vertex base URL;
         # native Gemini uses the public Gemini API shape.
         if upstream_base_url:
-            url = build_copilot_upstream_url(upstream_base_url, request.url.path)
+            url = build_copilot_upstream_url(
+                upstream_base_url, request.url.path, openai_compatible=False
+            )
             if is_streaming:
                 url = url.replace(":generateContent", ":streamGenerateContent")
             if request.url.query:
@@ -1000,6 +1039,8 @@ class GeminiHandlerMixin:
                     outcome_provider=provider_name,
                     prefix_tracker=gemini_prefix_tracker,
                     original_messages=messages,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
             else:
                 response = await self._retry_request("POST", url, headers, body)
@@ -1193,6 +1234,8 @@ class GeminiHandlerMixin:
                     provider_input_tokens=provider_prompt_tokens,
                     output_tokens=output_tokens,
                     tokens_saved=tokens_saved,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                     attempted_input_tokens=total_input_tokens + tokens_saved,
                     cache_read_tokens=cache_read_tokens,
                     uncached_input_tokens=uncached_input_tokens,
@@ -1208,11 +1251,13 @@ class GeminiHandlerMixin:
 
                 if tokens_saved > 0:
                     logger.info(
-                        f"[{request_id}] Gemini {model}: {original_tokens:,} → {optimized_tokens:,} "
+                        f"[{request_id}] Gemini {safe_id(model)}: {original_tokens:,} → {optimized_tokens:,} "
                         f"(saved {tokens_saved:,} tokens)"
                     )
                 else:
-                    logger.info(f"[{request_id}] Gemini {model}: {original_tokens:,} tokens")
+                    logger.info(
+                        f"[{request_id}] Gemini {safe_id(model)}: {original_tokens:,} tokens"
+                    )
 
                 # Remove transport framing headers (the body is re-framed here)
                 # and inject Headroom compression metrics (for SaaS metering).
@@ -1246,12 +1291,13 @@ class GeminiHandlerMixin:
             log_request_failure(
                 request_id, "Gemini request", e, provider=provider_name, model=model
             )
+            status_code = gateway_timeout_status(e, 502)
             return JSONResponse(
-                status_code=gateway_timeout_status(e, 502),
+                status_code=status_code,
                 content={
                     "error": {
                         "message": "An error occurred while processing your request. Please try again.",
-                        "code": 502,
+                        "code": status_code,
                     }
                 },
             )
@@ -1320,6 +1366,8 @@ class GeminiHandlerMixin:
             request_id=request_id,
         )
 
+        await self._enforce_request_rate_limit(request, headers, "gemini")
+
         # Budget check
         cost_tracker = self.cost_tracker
         if cost_tracker:
@@ -1377,6 +1425,9 @@ class GeminiHandlerMixin:
                     lambda: self.openai_pipeline.apply(
                         messages=messages,
                         model=model,
+                        # The handler's ruler: the replay recount below and
+                        # the inflation guard compare against it (#5037).
+                        token_counter=tokenizer,
                         model_limit=context_limit,
                         context=extract_user_query(messages),
                         frozen_message_count=gemini_frozen_count,
@@ -1459,6 +1510,9 @@ class GeminiHandlerMixin:
             optimization_latency,
             prefix_tracker=gemini_prefix_tracker,
             original_messages=messages,
+            conversation_key=self._gemini_conversation_key(gemini_prefix_tracker),
+            # None on a bypassed turn: its 0 is not the running total.
+            conversation_tokens_saved=(max(0, tokens_saved) if _decision.should_compress else None),
         )
 
     async def handle_gemini_stream_generate_content(
@@ -1529,6 +1583,8 @@ class GeminiHandlerMixin:
             request_id=request_id,
         )
 
+        await self._enforce_request_rate_limit(request, headers, provider_name)
+
         # Convert Gemini format to messages for optimization
         system_instruction = body.get("systemInstruction")
         messages, preserved_indices = self._gemini_contents_to_messages(
@@ -1543,7 +1599,9 @@ class GeminiHandlerMixin:
             # All content has non-text parts, skip compression entirely
             # Just forward the countTokens request as-is
             if upstream_base_url:
-                url = build_copilot_upstream_url(upstream_base_url, request.url.path)
+                url = build_copilot_upstream_url(
+                    upstream_base_url, request.url.path, openai_compatible=False
+                )
                 if request.url.query:
                     url = f"{url}?{request.url.query}"
             else:
@@ -1600,6 +1658,9 @@ class GeminiHandlerMixin:
                     lambda: self.openai_pipeline.apply(
                         messages=messages,
                         model=model,
+                        # The handler's ruler: the replay recount below and
+                        # the inflation guard compare against it (#5037).
+                        token_counter=tokenizer,
                         model_limit=context_limit,
                         context=extract_user_query(messages),
                         frozen_message_count=gemini_frozen_count,
@@ -1640,7 +1701,9 @@ class GeminiHandlerMixin:
 
         # Build URL
         if upstream_base_url:
-            url = build_copilot_upstream_url(upstream_base_url, request.url.path)
+            url = build_copilot_upstream_url(
+                upstream_base_url, request.url.path, openai_compatible=False
+            )
             if request.url.query:
                 url = f"{url}?{request.url.query}"
         else:
@@ -1694,12 +1757,12 @@ class GeminiHandlerMixin:
 
             if tokens_saved > 0:
                 logger.info(
-                    f"[{request_id}] Gemini countTokens {model}: {original_tokens:,} → {compressed_tokens:,} "
+                    f"[{request_id}] Gemini countTokens {safe_id(model)}: {original_tokens:,} → {compressed_tokens:,} "
                     f"(saved {tokens_saved:,} tokens, transforms: {transforms_applied})"
                 )
             else:
                 logger.info(
-                    f"[{request_id}] Gemini countTokens {model}: {compressed_tokens:,} tokens"
+                    f"[{request_id}] Gemini countTokens {safe_id(model)}: {compressed_tokens:,} tokens"
                 )
 
             # Remove transport framing headers (the body is re-framed here).
@@ -1715,12 +1778,13 @@ class GeminiHandlerMixin:
             log_request_failure(
                 request_id, "Gemini countTokens", e, provider=provider_name, model=model
             )
+            status_code = gateway_timeout_status(e, 502)
             return JSONResponse(
-                status_code=gateway_timeout_status(e, 502),
+                status_code=status_code,
                 content={
                     "error": {
                         "message": "An error occurred while processing your request. Please try again.",
-                        "code": 502,
+                        "code": status_code,
                     }
                 },
             )

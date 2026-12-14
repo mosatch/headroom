@@ -11,10 +11,12 @@ import {
 import {
   BASE_URL_HEADER,
   EXCLUDE_HOSTS_ENV,
+  MODEL_CONTEXT_HEADER,
   ORIGINAL_PATH_HEADER,
   PROJECT_HEADER,
   SESSION_TOKEN_HEADER,
   installHeadroomTransport,
+  projectHeaderValue,
   modelBaseRoutesThroughProxy,
   normalizeExcludeHosts,
   setHeadroomWireRoots,
@@ -211,17 +213,34 @@ function routeModelsThroughProxy(
     if (!modelBaseRoutesThroughProxy(baseURL, proxyUrl, excludeHosts)) continue;
     if (suffix === "/messages" && !anthropicBaseKeepsPath(baseURL)) continue;
     const upstream = new URL(baseURL);
+    const contextWindow = modelInputBudget(model.limit);
     models.update(providerID, modelID, (draft) => {
       draft.settings = { ...draft.settings, baseURL: `${proxyUrl}/v1` };
       draft.headers = {
         ...draft.headers,
         [BASE_URL_HEADER]: upstream.origin,
         [ORIGINAL_PATH_HEADER]: `${trimTrailingSlashes(upstream.pathname)}${suffix}`,
-        [PROJECT_HEADER]: project,
+        [PROJECT_HEADER]: projectHeaderValue(project),
         ...(sessionToken ? { [SESSION_TOKEN_HEADER]: sessionToken } : {}),
+        ...(contextWindow ? { [MODEL_CONTEXT_HEADER]: contextWindow } : {}),
       };
     });
   }
+}
+
+// The window the proxy should compress against: the declared input limit when
+// the model has one (the proxy's own tables are input budgets), else the total
+// context. OpenCode knows the window of a gateway alias such as
+// `minimax-m3.1-flash-free`; the proxy cannot look it up and would assume 128K.
+function modelInputBudget(limit: unknown): string | undefined {
+  if (!limit || typeof limit !== "object") return undefined;
+  const { input, context } = limit as { input?: unknown; context?: unknown };
+  for (const value of [input, context]) {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+      return String(value);
+    }
+  }
+  return undefined;
 }
 
 // Every base URL the 2.x transform can see. The transport only needs the ones
