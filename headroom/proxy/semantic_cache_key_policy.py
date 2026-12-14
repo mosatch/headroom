@@ -102,27 +102,97 @@ def compute_request_cache_partition(request: Any) -> str | None:
     return compute_cache_partition(headers, principal=principal)
 
 
+# Fields whose value is opaque, model-visible payload rather than request
+# structure: tool call arguments, JSON Schema bodies, and their literal values.
+# ``cache_control`` inside them is application data, not a transport directive,
+# so it must stay in the key — two requests that differ there can generate
+# different completions (see #4272).
+_LITERAL_PAYLOAD_FIELDS = frozenset(
+    {
+        "arguments",  # OpenAI/Anthropic tool call arguments (and its JSON string)
+        "const",
+        "default",
+        "enum",
+        "example",
+        "examples",
+        "input",  # Anthropic tool_use input
+        "input_schema",  # Anthropic tool definition
+        "parameters",  # OpenAI tool definition
+        "properties",  # JSON Schema property names and their schemas
+        "schema",  # OpenAI response_format json_schema
+        "text",  # content-block text, when a client sends it as structured data
+    }
+)
+
+
 def strip_cache_control(obj: Any) -> Any:
-    """Recursively drop prompt-cache annotations, preserving schema properties."""
-    return _strip_cache_control(obj, preserve_key=False)
+    """Drop transport prompt-cache annotations, preserving literal payloads.
 
-
-def _strip_cache_control(obj: Any, *, preserve_key: bool) -> Any:
-    """Strip directives while retaining names inside JSON Schema ``properties``.
-
-    ``cache_control`` is also a valid user-defined JSON Schema property name.
-    Its value still needs normal recursion because that property's schema may
-    itself contain prompt-cache annotations.
+    ``cache_control`` is overloaded: on a content block, a ``system`` entry or a
+    tool definition it is a caching directive the provider never feeds to the
+    model, so it must not fragment the key; inside tool arguments or a JSON
+    Schema it is ordinary application data whose value can change the
+    completion, so stripping it would alias two different requests onto one
+    cached response (see #4272). Recursion therefore stops at the payload
+    fields listed in ``_LITERAL_PAYLOAD_FIELDS`` and continues everywhere else.
     """
     if isinstance(obj, dict):
         return {
-            k: _strip_cache_control(v, preserve_key=k == "properties")
+            k: v if k in _LITERAL_PAYLOAD_FIELDS else strip_cache_control(v)
             for k, v in obj.items()
-            if k != "cache_control" or preserve_key
+            if k != "cache_control"
         }
     if isinstance(obj, list):
-        return [_strip_cache_control(item, preserve_key=False) for item in obj]
+        return [strip_cache_control(item) for item in obj]
     return obj
+
+
+# JSON Schema keywords whose value is instance data, not a schema: a mapping in
+# them is application data, so a ``properties`` key there is not a property map.
+_SCHEMA_DATA_KEYWORDS = frozenset({"const", "default", "enum", "example", "examples"})
+
+# JSON Schema keywords whose value maps application-chosen names to subschemas:
+# their keys are names, never keywords, so every value is walked as a schema.
+_NAMED_SCHEMA_MAPS = frozenset(
+    {"$defs", "definitions", "dependencies", "dependentSchemas", "patternProperties"}
+)
+
+# Key of the property-order record in the serialized key. Shaping fields arrive
+# as keyword arguments, so they are identifiers and can never use this name.
+_PROPERTY_ORDER_KEY = "property-order"
+
+
+def _property_orders(obj: Any, path: tuple[str | int, ...] = ()) -> list[list[Any]]:
+    """Record the order of every JSON Schema ``properties`` mapping under ``obj``.
+
+    The key is serialized with ``sort_keys``, which is right for request
+    structure but drops the order of a schema's ``properties``, and structured
+    outputs emit an object's keys in the order its schema lists them (within the
+    required and optional groups). The serialized payload is left as it is, so
+    literal values keep their JSON types; this returns ``[path, names]`` for each
+    property map instead, walking other mappings in sorted key order so their
+    own order is still ignored. Values of ``const``/``default``/``enum``/
+    ``example(s)`` are data and are not walked; the entries of ``properties``,
+    ``$defs`` and the other named-subschema maps are walked by value, whatever
+    their names.
+    """
+    orders: list[list[Any]] = []
+    if isinstance(obj, dict):
+        for key in sorted(obj):
+            value = obj[key]
+            if key == "properties" and isinstance(value, dict):
+                orders.append([[*path, key], list(value)])
+                for name in sorted(value):
+                    orders += _property_orders(value[name], (*path, key, name))
+            elif key in _NAMED_SCHEMA_MAPS and isinstance(value, dict):
+                for name in sorted(value):
+                    orders += _property_orders(value[name], (*path, key, name))
+            elif key not in _SCHEMA_DATA_KEYWORDS:
+                orders += _property_orders(value, (*path, key))
+    elif isinstance(obj, list):
+        for index, item in enumerate(obj):
+            orders += _property_orders(item, (*path, index))
+    return orders
 
 
 def compute_semantic_cache_key(
@@ -135,25 +205,39 @@ def compute_semantic_cache_key(
     """Compute a stable cache key from request content and shaping fields.
 
     ``cache_control`` is stripped from ``messages`` as well as the shaping
-    fields: it is a prompt-caching directive for the upstream provider that
-    never changes the generated completion, so a moved breakpoint must not
-    fragment the key. Messages are the primary key component and, on the
-    Anthropic path, the most common place a client (e.g. Claude Code) moves a
-    breakpoint between turns, so leaving them un-stripped defeated the strip for
-    the field that matters most.
+    fields: at request-structure positions it is a prompt-caching directive for
+    the upstream provider that never changes the generated completion, so a
+    moved breakpoint must not fragment the key. Messages are the primary key
+    component and, on the Anthropic path, the most common place a client (e.g.
+    Claude Code) moves a breakpoint between turns, so leaving them un-stripped
+    defeated the strip for the field that matters most.
+
+    Opaque payload keeps its ``cache_control``-named fields: inside tool inputs,
+    tool schemas, and ``const``/``default``/``enum`` values that name is
+    application data the model sees, so requests differing there must not share
+    a key (see :func:`strip_cache_control`).
+
+    In the shaping fields, the order of each JSON Schema ``properties`` mapping
+    is recorded next to the payload (see :func:`_property_orders`): a
+    structured-output schema or a tool input schema whose properties are
+    reordered asks for a differently ordered reply, so it must not be served the
+    cached one. Requests whose shaping fields hold no ``properties`` mapping
+    keep the key they had before the record existed.
 
     ``partition`` (see :func:`compute_cache_partition`) is mandatory: a shared
     proxy must never answer one caller from another caller's cached response.
     """
     if not partition:
         raise ValueError("semantic cache key requires a caller partition")
-    normalized = json.dumps(
-        {
-            "partition": partition,
-            "model": model,
-            "messages": strip_cache_control(messages),
-            **{k: strip_cache_control(v) for k, v in key_fields.items()},
-        },
-        sort_keys=True,
-    )
+    fields = {k: strip_cache_control(v) for k, v in key_fields.items()}
+    payload: dict[str, Any] = {
+        "partition": partition,
+        "model": model,
+        "messages": strip_cache_control(messages),
+        **fields,
+    }
+    property_orders = _property_orders(fields)
+    if property_orders:
+        payload[_PROPERTY_ORDER_KEY] = property_orders
+    normalized = json.dumps(payload, sort_keys=True)
     return hashlib.sha256(normalized.encode()).hexdigest()[:32]

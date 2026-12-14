@@ -58,9 +58,9 @@
 //!   per-content-type byte thresholds. The gate and the threshold
 //!   plumbing already shipped; **this PR** completes the item by wiring
 //!   the two remaining compressor arms — `SourceCode` →
-//!   CodeAwareCompressor (falling back to cached Kompress when the
-//!   compressor returns its input unchanged) and `PlainText` → cached
-//!   Kompress — and by moving the `SourceCode` / `PlainText` thresholds
+//!   CodeAwareCompressor (left unchanged when the compressor returns its
+//!   input unchanged: code is never handed to the prose model, #4214) and
+//!   `PlainText` → cached Kompress — and by moving the `SourceCode` / `PlainText` thresholds
 //!   off their placeholder 512 to the specified 2048 / 5120. `Html`
 //!   stays no-op.
 //! - **PR-B7** wires CCR retrieval-marker injection.
@@ -99,6 +99,7 @@
 //! parameter in the signature now means later PRs are pure
 //! implementation swaps, not signature redesigns.
 
+use std::time::Instant;
 use std::{collections::HashSet, sync::OnceLock};
 
 #[cfg(feature = "ml")]
@@ -113,11 +114,16 @@ use super::code_compressor::{CodeAwareCompressor, CodeCompressorConfig};
 use super::content_detector::{detect_content_type, ContentType};
 use super::diff_compressor::{DiffCompressor, DiffCompressorConfig};
 #[cfg(feature = "ml")]
-use super::kompress::{Kompress, KompressConfig};
+use super::kompress::{CompressOptions, Kompress, KompressConfig};
 use super::log_compressor::{LogCompressor, LogCompressorConfig};
+use super::pipeline::reformats::{
+    csv_schema_table, lossless_pass, TerminalCleanup, LOSSLESS_STRATEGIES, STRATEGY_CSV_SCHEMA,
+};
 use super::pipeline::JsonMinifier;
+use super::pipeline::ReformatTransform;
 use super::search_compressor::{SearchCompressor, SearchCompressorConfig};
 use super::smart_crusher::{SmartCrusher, SmartCrusherConfig};
+use super::terminal_command::cleanable_tool_use_ids;
 use crate::ccr::{compute_key, marker_for, CcrStore};
 use crate::tokenizer::get_tokenizer;
 
@@ -133,12 +139,46 @@ const STRATEGY_SEARCH_COMPRESSOR: &str = "search_compressor";
 const STRATEGY_DIFF_COMPRESSOR: &str = "diff_compressor";
 /// Strategy tag emitted when CodeAwareCompressor rewrote a source-code block.
 const STRATEGY_CODE_COMPRESSOR: &str = "code_compressor";
-/// Strategy tag emitted when Kompress rewrote a plain-text block (also
-/// used by the SourceCode arm's passthrough fallback — see
-/// [`dispatch_compressor`]). Only the `ml` build has a Kompress arm to
-/// emit it.
+/// Strategy tag emitted when Kompress rewrote a plain-text block. Only
+/// the `ml` build has a Kompress arm to emit it.
 #[cfg(feature = "ml")]
 const STRATEGY_KOMPRESS: &str = "kompress";
+
+/// A lossless rewrite at or below this fraction of the input's bytes is
+/// enough on its own: the lossy arm is skipped. Same value as the
+/// pipeline's `reformat_target_ratio` default (`pipeline/config.rs`).
+const LOSSLESS_TARGET_RATIO: f64 = 0.5;
+
+/// Env kill switch shared with Python's `lossless_compaction`
+/// (`HEADROOM_LOSSLESS_COMPACTION=0|false|no|off` disables every lossless
+/// reformat and terminal cleanup). Read per call, like the Python side, so a runtime env
+/// update applies without a restart.
+const LOSSLESS_COMPACTION_ENV: &str = "HEADROOM_LOSSLESS_COMPACTION";
+
+fn lossless_compaction_enabled() -> bool {
+    std::env::var(LOSSLESS_COMPACTION_ENV).map_or(true, |raw| {
+        !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// Byte-exact mode, shared with Python (`HEADROOM_LOSSLESS=1|true|yes|on`):
+/// no step may change bytes it cannot restore, so terminal cleanup and the
+/// csv-schema table (it restores parsed values, not the original JSON text)
+/// are off.
+/// Read per call, like [`LOSSLESS_COMPACTION_ENV`].
+const BYTE_EXACT_ENV: &str = "HEADROOM_LOSSLESS";
+
+fn byte_exact_mode() -> bool {
+    std::env::var(BYTE_EXACT_ENV).is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
 
 /// Empty query context passed to compressors that take a relevance
 /// query string. PR-B3 dispatcher does not yet plumb the user's last
@@ -659,10 +699,19 @@ fn run_kompress_init() {
             }
         }
     };
-    let ready = slot.is_some();
     let _ = KOMPRESS_INSTANCE.set(slot);
+    if let Some(Some(kompress)) = KOMPRESS_INSTANCE.get() {
+        // The latency canary (seconds of inference) runs before the slot is
+        // published: both callers are off the request path (the lazy init
+        // thread, the startup warmup thread), and until READY every dispatch
+        // is a NoOp instead of queueing behind the probe for the model.
+        kompress.run_canary();
+    }
     KOMPRESS_STATE.store(kompress_slot::READY, Ordering::Release);
-    tracing::info!(event = "kompress_init_complete", kompress_ready = ready);
+    tracing::info!(
+        event = "kompress_init_complete",
+        kompress_ready = kompress_ready()
+    );
 }
 
 /// Non-blocking request-path accessor for the Kompress slot.
@@ -704,18 +753,27 @@ fn kompress_cached() -> Option<&'static Kompress> {
 }
 
 /// Route `text` through Kompress when the model is cache-resident;
-/// otherwise fall back to a deterministic no-op. Shared by the
-/// `PlainText` arm and the `SourceCode` arm's passthrough fallback.
+/// otherwise fall back to a deterministic no-op. Only the `PlainText`
+/// arm calls it: source code that the code compressor declines is
+/// deliberately not routed here (Kompress drops keywords from code).
 ///
-/// Not a full port of the Python router's fallback chain: that one also
-/// re-runs Kompress when the code compressor returns *changed but not
-/// smaller* output, whereas this arm sends only an exact passthrough
-/// here and leaves the changed-but-not-smaller case to the
-/// tokenizer-rejection gate in `compress_one_block`.
+/// `request_started` is when the live-zone request began: every block of
+/// one request shares one `HEADROOM_COMPRESSION_DEADLINE_MS` deadline, as
+/// Python's `ContentRouter.share_request_deadline` does.
 #[cfg(feature = "ml")]
-fn kompress_or_noop(text: &str, content_type: ContentType) -> DispatchResult {
+fn kompress_or_noop(
+    text: &str,
+    content_type: ContentType,
+    request_started: Instant,
+) -> DispatchResult {
     if let Some(k) = kompress_cached() {
-        let result = k.compress(text);
+        let result = k.compress_with(
+            text,
+            CompressOptions {
+                deadline_started_at: Some(request_started),
+                ..CompressOptions::default()
+            },
+        );
         if !result.is_passthrough() && result.compressed != text {
             return DispatchResult::Compressed {
                 strategy: STRATEGY_KOMPRESS,
@@ -732,7 +790,11 @@ fn kompress_or_noop(text: &str, content_type: ContentType) -> DispatchResult {
 /// deterministic no-op. Separate definition rather than a lint-silenced
 /// unused parameter, so the no-ml build has no dead argument to explain.
 #[cfg(not(feature = "ml"))]
-fn kompress_or_noop(_text: &str, content_type: ContentType) -> DispatchResult {
+fn kompress_or_noop(
+    _text: &str,
+    content_type: ContentType,
+    _request_started: Instant,
+) -> DispatchResult {
     DispatchResult::NoOp {
         content_type: content_type.as_str(),
     }
@@ -768,9 +830,7 @@ pub fn warm_live_zone_compressors() -> bool {
 fn warm_kompress_blocking() -> bool {
     loop {
         match KOMPRESS_STATE.load(Ordering::Acquire) {
-            kompress_slot::READY => {
-                return KOMPRESS_INSTANCE.get().is_some_and(|slot| slot.is_some());
-            }
+            kompress_slot::READY => return kompress_ready(),
             kompress_slot::UNINIT => {
                 if KOMPRESS_STATE
                     .compare_exchange(
@@ -790,6 +850,16 @@ fn warm_kompress_blocking() -> bool {
     }
 }
 
+/// Whether the settled slot holds a model that will compress: loaded, and
+/// not turned off by a failed canary or the failure latch.
+#[cfg(feature = "ml")]
+fn kompress_ready() -> bool {
+    KOMPRESS_INSTANCE
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(Kompress::is_enabled)
+}
+
 /// Without the `ml` feature there is no Kompress slot to warm.
 #[cfg(not(feature = "ml"))]
 fn warm_kompress_blocking() -> bool {
@@ -805,10 +875,9 @@ fn warm_kompress_blocking() -> bool {
 // arms to a deterministic no-op, bypassing their compressor entirely.
 //
 // One operator-facing caveat: granularity is per ARM, not per
-// compressor. `plain_text` alone does not stop Kompress runs reached
-// through the SourceCode arm's passthrough fallback; disabling
-// `source_code` as well is what removes Kompress from traffic entirely
-// (at the cost of also disabling the code compressor).
+// compressor. Only the `PlainText` arm reaches Kompress, so disabling
+// `plain_text` removes Kompress from traffic; `source_code` governs
+// the code compressor alone.
 
 /// Parse the comma-separated arm list. Blank entries are skipped;
 /// unknown names are ignored with a warning rather than failing the
@@ -957,6 +1026,24 @@ pub fn compress_anthropic_live_zone_with_ccr(
     model: &str,
     ccr_store: Option<&dyn CcrStore>,
 ) -> Result<LiveZoneOutcome, LiveZoneError> {
+    compress_anthropic_live_zone_since(
+        body_raw,
+        frozen_message_count,
+        model,
+        ccr_store,
+        Instant::now(),
+    )
+}
+
+/// [`compress_anthropic_live_zone_with_ccr`] for a request that began at
+/// `request_started`: every block shares that one Kompress deadline origin.
+fn compress_anthropic_live_zone_since(
+    body_raw: &[u8],
+    frozen_message_count: usize,
+    model: &str,
+    ccr_store: Option<&dyn CcrStore>,
+    request_started: Instant,
+) -> Result<LiveZoneOutcome, LiveZoneError> {
     let parsed: Value = serde_json::from_slice(body_raw).map_err(LiveZoneError::BodyNotJson)?;
     let messages = parsed
         .get("messages")
@@ -1020,6 +1107,10 @@ pub fn compress_anthropic_live_zone_with_ccr(
     // produced compressed output; the byte-threshold gate filters
     // sub-threshold content first.
     let tokenizer = get_tokenizer(model);
+    // Tool results that may get terminal cleanup: output of a known build
+    // or test command (see `terminal_command`). Everything else, including
+    // file reads and blocks with no matching call, keeps its bytes.
+    let cleanable = cleanable_tool_use_ids(messages);
 
     for slot in plan {
         let outcome = match slot.kind {
@@ -1035,8 +1126,11 @@ pub fn compress_anthropic_live_zone_with_ccr(
                 block_type,
                 content_text,
                 content_byte_range,
+                tool_use_id,
             } => {
                 let detected = detect_content_type(&content_text);
+                let terminal_cleanup = block_type == "tool_result"
+                    && tool_use_id.is_some_and(|id| cleanable.contains(&id));
                 let outcome: BlockOutcome = compress_one_block(
                     &content_text,
                     detected.content_type,
@@ -1047,6 +1141,8 @@ pub fn compress_anthropic_live_zone_with_ccr(
                     tokenizer.as_ref(),
                     &mut replacements,
                     ccr_store,
+                    terminal_cleanup,
+                    request_started,
                 );
                 outcome
             }
@@ -1065,6 +1161,8 @@ pub fn compress_anthropic_live_zone_with_ccr(
                     tokenizer.as_ref(),
                     &mut replacements,
                     ccr_store,
+                    false,
+                    request_started,
                 )
             }
         };
@@ -1128,6 +1226,9 @@ pub fn compress_anthropic_live_zone_with_ccr(
 ///    original_tokens` keep the original and tag `RejectedNotSmaller`
 ///    (note: tokens, not bytes, drive the gate).
 /// 4. Otherwise record the replacement and tag `Compressed`.
+///
+/// `terminal_cleanup` is true only for the result of a known build or
+/// test command; it lets [`TerminalCleanup`] strip colour codes first.
 #[allow(clippy::too_many_arguments)]
 fn compress_one_block(
     content_text: &str,
@@ -1139,25 +1240,65 @@ fn compress_one_block(
     tokenizer: &dyn crate::tokenizer::Tokenizer,
     replacements: &mut Vec<Replacement>,
     ccr_store: Option<&dyn CcrStore>,
+    terminal_cleanup: bool,
+    request_started: Instant,
 ) -> BlockOutcome {
     // 1. Byte-threshold gate. Empty content always falls through to
     //    `dispatch_compressor` (which short-circuits on empty), so
     //    only check when the slot has real bytes — this preserves
     //    the existing "tool_result with no inner content" pathway.
+    //    The threshold is for the lossy compressors only: lossless steps
+    //    and terminal cleanup have no minimum size, so a small block still
+    //    gets them when the result is strictly smaller in tokens, and is
+    //    left as it is otherwise. No CCR marker, nothing stored.
     if !content_text.is_empty() && content_text.len() < threshold_for(content_type) {
-        return BlockOutcome {
-            message_index,
-            block_index,
-            block_type,
-            action: BlockAction::BelowByteThreshold {
+        let shrunk = marker_free_below_threshold(content_text, content_type, terminal_cleanup)
+            .and_then(|(compressed, strategy)| {
+                let original_tokens = tokenizer.count_text(content_text);
+                let compressed_tokens = tokenizer.count_text(&compressed);
+                (compressed_tokens < original_tokens).then_some((
+                    compressed,
+                    strategy,
+                    original_tokens,
+                    compressed_tokens,
+                ))
+            });
+        let action = match shrunk {
+            Some((compressed, strategy, original_tokens, compressed_tokens)) => {
+                let action = BlockAction::Compressed {
+                    strategy,
+                    original_bytes: content_text.len(),
+                    compressed_bytes: compressed.len(),
+                    original_tokens,
+                    compressed_tokens,
+                };
+                replacements.push(Replacement {
+                    range: content_byte_range,
+                    replacement: serde_json::to_vec(&compressed)
+                        .expect("string is always JSON-encodable"),
+                });
+                action
+            }
+            None => BlockAction::BelowByteThreshold {
                 content_type: content_type.as_str(),
                 byte_count: content_text.len(),
                 threshold_bytes: threshold_for(content_type),
             },
         };
+        return BlockOutcome {
+            message_index,
+            block_index,
+            block_type,
+            action,
+        };
     }
 
-    match dispatch_compressor(content_text, content_type) {
+    match dispatch_compressor(
+        content_text,
+        content_type,
+        terminal_cleanup,
+        request_started,
+    ) {
         DispatchResult::NoOp { content_type } => BlockOutcome {
             message_index,
             block_index,
@@ -1184,7 +1325,7 @@ fn compress_one_block(
             // stays honest — the marker costs ~6 tokens and we'd
             // rather forward the original than ship a bigger payload
             // for a 5-byte block.
-            let (compressed_for_replacement, ccr_hash_emitted) = if strategy == "json_minifier" {
+            let (compressed_for_replacement, ccr_hash_emitted) = if is_marker_free(strategy) {
                 (compressed, None)
             } else {
                 maybe_inject_ccr_marker(content_text, &compressed, ccr_store)
@@ -1291,6 +1432,8 @@ struct BlockHeader<'a> {
     r#type: Option<&'a str>,
     #[serde(borrow, default)]
     content: Option<&'a RawValue>,
+    #[serde(default)]
+    tool_use_id: Option<String>,
 }
 
 /// Per-block dispatch slot the planner emits.
@@ -1305,6 +1448,8 @@ enum SlotKind {
         block_type: String,
         content_text: String,
         content_byte_range: (usize, usize),
+        /// A `tool_result`'s `tool_use_id`, to find the call that made it.
+        tool_use_id: Option<String>,
     },
     /// String-shaped message content (Anthropic legacy shape: the
     /// whole message's `content` is a JSON string, no per-block
@@ -1436,6 +1581,7 @@ fn plan_block_replacements(
                             block_type,
                             content_text: String::new(),
                             content_byte_range: (block_offset_in_body, block_offset_in_body),
+                            tool_use_id: None,
                         },
                     });
                     continue;
@@ -1459,6 +1605,7 @@ fn plan_block_replacements(
                             block_type,
                             content_text: String::new(),
                             content_byte_range: (block_offset_in_body, block_offset_in_body),
+                            tool_use_id: None,
                         },
                     });
                     continue;
@@ -1477,6 +1624,7 @@ fn plan_block_replacements(
                         block_type,
                         content_text: String::new(),
                         content_byte_range: (block_offset_in_body, block_offset_in_body),
+                        tool_use_id: None,
                     },
                 });
                 continue;
@@ -1495,6 +1643,7 @@ fn plan_block_replacements(
                     block_type,
                     content_text: String::new(),
                     content_byte_range: (block_offset_in_body, block_offset_in_body),
+                    tool_use_id: None,
                 },
             });
             continue;
@@ -1511,6 +1660,7 @@ fn plan_block_replacements(
                 block_type,
                 content_text: unescaped,
                 content_byte_range: (inner_field_start_in_body, inner_field_end_in_body),
+                tool_use_id: header.tool_use_id,
             },
         });
     }
@@ -1637,15 +1787,20 @@ enum DispatchResult {
 /// - `BuildOutput` → LogCompressor
 /// - `SearchResults` → SearchCompressor
 /// - `GitDiff` → DiffCompressor
-/// - `SourceCode` → CodeAwareCompressor, falling back to cached
-///   Kompress on exact passthrough (PR-B4)
+/// - `SourceCode` → CodeAwareCompressor; an exact passthrough stays a
+///   no-op, never Kompress (PR-B4, #4214)
 /// - `PlainText` → cached Kompress, cache-cold → no-op (PR-B4)
 /// - `Html` → no-op (no compressor)
 ///
 /// Any arm whose content type is named in
 /// `HEADROOM_LIVE_ZONE_DISABLE_ARMS` short-circuits to a no-op before
 /// the table below is consulted.
-fn dispatch_compressor(text: &str, content_type: ContentType) -> DispatchResult {
+fn dispatch_compressor(
+    text: &str,
+    content_type: ContentType,
+    terminal_cleanup: bool,
+    request_started: Instant,
+) -> DispatchResult {
     if text.is_empty() {
         return DispatchResult::NoOp {
             content_type: content_type.as_str(),
@@ -1662,6 +1817,140 @@ fn dispatch_compressor(text: &str, content_type: ContentType) -> DispatchResult 
         };
     }
 
+    // Marker-free steps run first: terminal cleanup when the caller
+    // allows it, then the lossless reformats (see `pipeline::reformats`).
+    // When they alone reach the pipeline's reformat target ratio, the
+    // block ships without a lossy compressor and without a retrieval
+    // marker. Otherwise the lossy arm runs on the cleaned text (never on
+    // the folded text: a line-dropping compressor must not separate a
+    // fold's header from its rows), and the marker-free rewrite is the
+    // fallback when that arm declines.
+    let (cleaned, best) = marker_free_pass(text, content_type, terminal_cleanup);
+    let Some((folded, strategy)) = best else {
+        return dispatch_lossy_or_table(text, content_type, request_started);
+    };
+    // Grep keeps its lossy SearchCompressor routing for now: lossless is
+    // only its fallback when that compressor declines. Setting this to
+    // `false` is what would let a heading fold replace it.
+    let lossy_first = content_type == ContentType::SearchResults;
+    let sufficient =
+        !lossy_first && folded.len() as f64 <= LOSSLESS_TARGET_RATIO * text.len() as f64;
+    let lossless = |folded| DispatchResult::Compressed {
+        strategy,
+        compressed: folded,
+    };
+    if sufficient {
+        return lossless(folded);
+    }
+    let base = cleaned.as_deref().unwrap_or(text);
+    match dispatch_lossy(base, content_type, request_started) {
+        DispatchResult::NoOp { .. } => lossless(folded),
+        // A lossy rewrite no smaller than the lossless one buys nothing
+        // for its retrieval marker. Grep's compressor keeps first choice
+        // unless its rewrite grew the text (an omission summary on few
+        // rows), which the token gate would reject, losing the fold too.
+        DispatchResult::Compressed { compressed, .. }
+            if compressed.len() >= folded.len()
+                && (!lossy_first || compressed.len() >= base.len()) =>
+        {
+            lossless(folded)
+        }
+        other => other,
+    }
+}
+
+/// Strategies that ship without a retrieval marker: the lossless ones,
+/// whose output carries everything, and terminal cleanup, whose removed
+/// colour codes are not information the model needs (nothing is stored).
+fn is_marker_free(strategy: &str) -> bool {
+    LOSSLESS_STRATEGIES.contains(&strategy) || strategy == TerminalCleanup.name()
+}
+
+/// Terminal cleanup (only when `terminal_cleanup` is set, outside
+/// byte-exact mode), then the [`lossless_pass`] on its output. Returns the
+/// cleaned text, if cleanup changed anything, and the best marker-free
+/// rewrite. A rewrite that includes cleanup is tagged `terminal_cleanup`,
+/// never a lossless strategy, even when a fold ran after it.
+fn marker_free_pass(
+    text: &str,
+    content_type: ContentType,
+    terminal_cleanup: bool,
+) -> (Option<String>, Option<(String, &'static str)>) {
+    if !lossless_compaction_enabled() {
+        return (None, None);
+    }
+    let cleaned = (terminal_cleanup
+        && !byte_exact_mode()
+        && TerminalCleanup.applies_to().contains(&content_type))
+    .then(|| TerminalCleanup.normalize(text))
+    .flatten();
+    let folded = lossless_pass(cleaned.as_deref().unwrap_or(text), content_type);
+    let best = match (&cleaned, folded) {
+        (Some(_), Some((out, _))) => Some((out, TerminalCleanup.name())),
+        (Some(c), None) => Some((c.clone(), TerminalCleanup.name())),
+        (None, folded) => folded,
+    };
+    (cleaned, best)
+}
+
+/// The marker-free rewrite of a block below its lossy byte threshold: the
+/// verified csv-schema table for a JSON array (above the threshold
+/// SmartCrusher already tries it first; never in byte-exact mode), the
+/// [`marker_free_pass`] otherwise.
+fn marker_free_below_threshold(
+    text: &str,
+    content_type: ContentType,
+    terminal_cleanup: bool,
+) -> Option<(String, &'static str)> {
+    if arm_disabled(content_type) || !lossless_compaction_enabled() {
+        return None;
+    }
+    if content_type == ContentType::JsonArray {
+        if byte_exact_mode() {
+            return None;
+        }
+        return csv_schema_table(text).map(|t| (t, STRATEGY_CSV_SCHEMA));
+    }
+    marker_free_pass(text, content_type, terminal_cleanup).1
+}
+
+/// [`dispatch_lossy`], with the verified csv-schema table for a JSON
+/// array the lossy arm left unchanged or only minified: SmartCrusher
+/// tries the table itself only from `min_items_to_analyze` rows. Not in
+/// byte-exact mode: the table cannot restore the original JSON text.
+fn dispatch_lossy_or_table(
+    text: &str,
+    content_type: ContentType,
+    request_started: Instant,
+) -> DispatchResult {
+    let result = dispatch_lossy(text, content_type, request_started);
+    if content_type != ContentType::JsonArray || !lossless_compaction_enabled() || byte_exact_mode()
+    {
+        return result;
+    }
+    let lossy_len = match &result {
+        DispatchResult::NoOp { .. } => text.len(),
+        DispatchResult::Compressed {
+            strategy: "json_minifier",
+            compressed,
+        } => compressed.len(),
+        _ => return result,
+    };
+    match csv_schema_table(text) {
+        Some(table) if table.len() < lossy_len => DispatchResult::Compressed {
+            strategy: STRATEGY_CSV_SCHEMA,
+            compressed: table,
+        },
+        _ => result,
+    }
+}
+
+/// The per-content-type compressor table behind [`dispatch_compressor`].
+fn dispatch_lossy(
+    text: &str,
+    content_type: ContentType,
+    request_started: Instant,
+) -> DispatchResult {
     match content_type {
         ContentType::JsonArray => {
             // The detector classifies arrays-of-scalars as JsonArray
@@ -1726,21 +2015,20 @@ fn dispatch_compressor(text: &str, content_type: ContentType) -> DispatchResult 
         // syntax errors, a min-token floor, and a compression-ratio
         // guard), so this arm only has to compare its output against
         // the input; the tokenizer-rejection gate in
-        // `compress_one_block` applies on top of that. When the code
-        // compressor doesn't shrink the block (e.g. it's already
-        // dense, or tree-sitter reverted on a parse error), fall back
-        // to Kompress rather than giving up — mirrors the Python
-        // router's no-shrink → Kompress fallback.
+        // `compress_one_block` applies on top of that.
+        //
+        // When the code compressor declines (exact passthrough), the block
+        // is left UNCHANGED. It is deliberately NOT handed to Kompress:
+        // that is a prose model that drops low-salience words, and for code
+        // those are keywords such as `for`, `in` and `if` (#4214). Mirrors
+        // the Python router, which no longer falls back from code to prose
+        // ML compression either.
         ContentType::SourceCode => {
             let result = code_compressor().compress(text);
             if result.compressed == text {
-                // Exact passthrough only: the compressor declined
-                // (min-token floor, unknown language, parse failure,
-                // ratio guard), so hand the block to Kompress. A
-                // rewrite that changed bytes without shrinking tokens
-                // is NOT retried here — `compress_one_block`'s
-                // tokenizer gate rejects it and forwards the original.
-                return kompress_or_noop(text, content_type);
+                return DispatchResult::NoOp {
+                    content_type: content_type.as_str(),
+                };
             }
             DispatchResult::Compressed {
                 strategy: STRATEGY_CODE_COMPRESSOR,
@@ -1759,7 +2047,7 @@ fn dispatch_compressor(text: &str, content_type: ContentType) -> DispatchResult 
             content_type: content_type.as_str(),
         },
 
-        ContentType::PlainText => kompress_or_noop(text, content_type),
+        ContentType::PlainText => kompress_or_noop(text, content_type, request_started),
         // No HTML compressor on the Rust side; pages are handled by
         // upstream extractors, not the proxy.
         ContentType::Html => DispatchResult::NoOp {
@@ -1830,6 +2118,100 @@ mod tests {
             LiveZoneOutcome::Modified { manifest, .. } => manifest,
         };
         manifest.block_outcomes.iter().map(|b| &b.action).collect()
+    }
+
+    /// Every block of a request shares the request's Kompress deadline: with
+    /// a request that started longer ago than the deadline, no block may
+    /// start a fresh deadline and compress. Deterministic, whatever the
+    /// inference speed and ambient config:
+    /// - the expired start is derived from the deadline the loaded instance
+    ///   enforces (read once per process, so the test cannot pin it);
+    /// - the control starts an hour in the future, so its deadline cannot
+    ///   run out (`Instant::elapsed` saturates at zero), and the per-call
+    ///   time budget and slot waits, read on every call, are pinned off.
+    ///
+    /// Skips, saying why, where the check cannot run: no model, a failed
+    /// canary, the deadline disabled, or the plain-text arm switched off.
+    #[cfg(feature = "ml")]
+    #[test]
+    fn blocks_of_an_expired_request_are_not_compressed() {
+        let _guard = crate::test_support::env_lock();
+        let skip = |why: &str| eprintln!("NOTE: skipped, {why}; nothing to check.");
+        if !warm_live_zone_compressors() {
+            return skip("Kompress is not loaded and enabled on this host");
+        }
+        if arm_disabled(ContentType::PlainText) {
+            return skip("HEADROOM_LIVE_ZONE_DISABLE_ARMS turns off the plain-text arm");
+        }
+        let Some(deadline) = kompress_cached().and_then(Kompress::request_deadline) else {
+            return skip("HEADROOM_COMPRESSION_DEADLINE_MS disables the request deadline");
+        };
+        let hour = std::time::Duration::from_secs(3600);
+        let (Some(expired_start), Some(unexpiring_start)) = (
+            Instant::now().checked_sub(deadline + std::time::Duration::from_secs(1)),
+            Instant::now().checked_add(hour),
+        ) else {
+            return skip("the request start falls outside this platform's clock range");
+        };
+        // Per-call bounds: no time budget, no acquire timeout, and a slot wait
+        // far longer than any inference, so only the deadline decides.
+        let pinned = [
+            ("HEADROOM_KOMPRESS_TIME_BUDGET_SECONDS", Some("0")),
+            ("HEADROOM_KOMPRESS_ACQUIRE_TIMEOUT_SECONDS", Some("0")),
+            ("HEADROOM_KOMPRESS_EXECUTION_TIMEOUT_MS", Some("3600000")),
+            ("HEADROOM_KOMPRESS_MUST_KEEP", None),
+        ];
+        for (name, value) in pinned {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+        let prose = |round: usize| {
+            (0..60)
+                .map(|i| {
+                    format!(
+                        "City officials announced today that the downtown project will \
+                         proceed despite concerns raised during round {round}.{i}."
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let b = body(json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_a", "content": prose(1)},
+                    {"type": "tool_result", "tool_use_id": "toolu_b", "content": prose(2)},
+                ],
+            }],
+        }));
+        let compressed = |o: &LiveZoneOutcome| {
+            outcome_block_actions(o)
+                .iter()
+                .filter(|a| matches!(a, BlockAction::Compressed { .. }))
+                .count()
+        };
+
+        // Control: the same request with a deadline that cannot run out
+        // compresses both blocks, so the assertion below is not vacuous.
+        let fresh =
+            compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, unexpiring_start)
+                .unwrap();
+        let expired =
+            compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, expired_start).unwrap();
+        for (name, _) in pinned {
+            std::env::remove_var(name);
+        }
+        assert_eq!(compressed(&fresh), 2, "{:?}", outcome_block_actions(&fresh));
+        assert_eq!(
+            compressed(&expired),
+            0,
+            "blocks must share the request's expired deadline, not start their own: {:?}",
+            outcome_block_actions(&expired)
+        );
     }
 
     #[test]
@@ -2238,6 +2620,7 @@ pub fn compress_openai_chat_live_zone(
     _auth_mode: AuthMode,
     model: &str,
 ) -> Result<LiveZoneOutcome, LiveZoneError> {
+    let request_started = Instant::now();
     let parsed: Value = serde_json::from_slice(body_raw).map_err(LiveZoneError::BodyNotJson)?;
     let messages = parsed
         .get("messages")
@@ -2314,7 +2697,9 @@ pub fn compress_openai_chat_live_zone(
             slot.block_type,
             tokenizer.as_ref(),
             &mut replacements,
-            None, // PR-C2: no CCR store yet on the OpenAI path.
+            None,  // PR-C2: no CCR store yet on the OpenAI path.
+            false, // no command signal on this path: no terminal cleanup
+            request_started,
         );
         block_outcomes.push(outcome);
     }
@@ -2695,6 +3080,7 @@ pub fn compress_openai_responses_live_zone(
     _auth_mode: AuthMode,
     model: &str,
 ) -> Result<LiveZoneOutcome, LiveZoneError> {
+    let request_started = Instant::now();
     let parsed: Value = serde_json::from_slice(body_raw).map_err(LiveZoneError::BodyNotJson)?;
 
     // Responses uses `input`. We accept both `input` and `messages`
@@ -2824,7 +3210,9 @@ pub fn compress_openai_responses_live_zone(
             slot.block_type,
             tokenizer.as_ref(),
             &mut replacements,
-            None, // PR-C3: no CCR store on the Responses path yet.
+            None,  // PR-C3: no CCR store on the Responses path yet.
+            false, // no command signal on this path: no terminal cleanup
+            request_started,
         );
         block_outcomes.push(outcome);
     }

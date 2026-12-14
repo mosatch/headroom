@@ -9,6 +9,7 @@ embedding, indexing, caching, and memory bubbling.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -188,6 +189,8 @@ class HierarchicalMemory:
             embedding = await self._embedder.embed(content)
             memory.embedding = embedding
 
+        self._validate_embedding(memory)
+
         # Save to store
         await self._store.save(memory)
 
@@ -255,6 +258,10 @@ class HierarchicalMemory:
             embeddings = await self._embedder.embed_batch(texts)
             for memory, embedding in zip(memories, embeddings):
                 memory.embedding = embedding
+
+        # Validate the whole batch before persisting any of its rows.
+        for memory in memories:
+            self._validate_embedding(memory)
 
         # Batch save
         await self._store.save_batch(memories)
@@ -476,6 +483,11 @@ class HierarchicalMemory:
         content_changed = False
 
         if content is not None and content != memory.content:
+            # Validate before mutating a possibly shared store/cache object.
+            if re_embed:
+                embedding = await self._embedder.embed(content)
+                self._validate_embedding(replace(memory, embedding=embedding))
+                memory.embedding = embedding
             memory.content = content
             content_changed = True
 
@@ -487,10 +499,6 @@ class HierarchicalMemory:
 
         if metadata is not None:
             memory.metadata.update(metadata)
-
-        # Re-embed if content changed
-        if content_changed and re_embed:
-            memory.embedding = await self._embedder.embed(memory.content)
 
         # Save updates
         await self._store.save(memory)
@@ -533,6 +541,7 @@ class HierarchicalMemory:
         new_content: str,
         supersede_time: datetime | None = None,
         auto_embed: bool = True,
+        metadata: dict[str, Any] | None = None,
     ) -> Memory:
         """Supersede an existing memory with a new version.
 
@@ -544,6 +553,7 @@ class HierarchicalMemory:
             new_content: Content for the new memory.
             supersede_time: When the supersession occurred (default: now).
             auto_embed: Whether to embed the new content.
+            metadata: Overlaid onto the old version's metadata for the new one.
 
         Returns:
             The new Memory that supersedes the old one.
@@ -564,6 +574,9 @@ class HierarchicalMemory:
             raise ValueError(f"Memory {old_memory_id} not found")
 
         # Create new memory with same scope
+        new_metadata = old_memory.metadata.copy()
+        if metadata:
+            new_metadata.update(metadata)
         new_memory = Memory(
             content=new_content,
             user_id=old_memory.user_id,
@@ -572,12 +585,14 @@ class HierarchicalMemory:
             turn_id=old_memory.turn_id,
             importance=old_memory.importance,
             entity_refs=old_memory.entity_refs.copy(),
-            metadata=old_memory.metadata.copy(),
+            metadata=new_metadata,
         )
 
         # Embed new content
         if auto_embed:
             new_memory.embedding = await self._embedder.embed(new_content)
+
+        self._validate_embedding(new_memory)
 
         # Perform supersession in store
         new_memory = await self._store.supersede(old_memory_id, new_memory, supersede_time)
@@ -791,14 +806,14 @@ class HierarchicalMemory:
     async def get_user_memories(
         self,
         user_id: str,
-        limit: int = 100,
+        limit: int | None = 100,
         include_sessions: bool = True,
     ) -> list[Memory]:
         """Get all memories for a user.
 
         Args:
             user_id: User identifier.
-            limit: Maximum memories to return.
+            limit: Maximum memories to return, or None for all matching memories.
             include_sessions: If True, include session-level memories.
                             If False, only return user-level memories.
 
@@ -841,6 +856,17 @@ class HierarchicalMemory:
     # =========================================================================
     # Internal Methods
     # =========================================================================
+
+    def _validate_embedding(self, memory: Memory) -> None:
+        """Reject incompatible vectors before changing the primary store."""
+        if memory.embedding is not None and memory.embedding.shape != (
+            self._vector_index.dimension,
+        ):
+            raise ValueError(
+                f"Embedding shape {memory.embedding.shape} does not match "
+                f"index dimension {self._vector_index.dimension}; configure vector_dimension "
+                "to match the embedder"
+            )
 
     async def _index_for_text_search(self, memory: Memory) -> None:
         """Index a memory for full-text search.

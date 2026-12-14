@@ -316,9 +316,17 @@ def compress(
         # round-trip (mode='agent' / verify_lossless).
         original_messages = messages
 
+        # Agent / verify_lossless mode recounts tokens_after below and
+        # subtracts it from the pipeline's tokens_before, so both must come
+        # from one counter; two lookups can resolve two (#5037). Without the
+        # recount both numbers come from the pipeline run alone.
+        recounts = agent_mode or cfg.verify_lossless
+        tokenizer = pipeline._get_tokenizer(model) if recounts else None
+
         result = pipeline.apply(
             messages=messages,
             model=model,
+            token_counter=tokenizer,
             model_limit=model_limit,
             context=context,
             biases=biases,
@@ -407,8 +415,8 @@ def compress(
 
         # Factoring and reverts change the messages after the pipeline counted
         # them; recount with the pipeline's own message-counting contract.
-        if agent_mode or cfg.verify_lossless:
-            tokens_after = pipeline._get_tokenizer(model).count_messages(compressed_messages)
+        if tokenizer is not None:
+            tokens_after = tokenizer.count_messages(compressed_messages)
 
         tokens_saved = tokens_before - tokens_after
         ratio = tokens_saved / tokens_before if tokens_before > 0 else 0.0
@@ -624,7 +632,7 @@ def _verify_and_revert(
     out: list[dict[str, Any]] = []
     reverted = 0
     for orig, comp in zip(original, compressed):
-        if orig == comp or _message_is_lossless(orig, comp):
+        if _message_is_lossless(orig, comp):
             out.append(comp)
         else:
             out.append(orig)
@@ -654,6 +662,8 @@ def _collect_string_pairs(orig: Any, comp: Any, pairs: list[tuple[str, str]]) ->
     Returns False if the structures diverge in shape (different types, lengths,
     or dict keys) — a shape we cannot verify and must conservatively revert.
     """
+    if orig is comp:
+        return True
     if isinstance(orig, str) and isinstance(comp, str):
         if orig != comp:
             pairs.append((orig, comp))
@@ -668,7 +678,7 @@ def _collect_string_pairs(orig: Any, comp: Any, pairs: list[tuple[str, str]]) ->
         return all(_collect_string_pairs(o, c, pairs) for o, c in zip(orig, comp))
     # Scalars (int/float/bool/None) must match exactly; transforms only touch
     # strings, so a changed non-string is unexpected.
-    return bool(orig == comp)
+    return type(orig) is type(comp) and bool(orig == comp)
 
 
 def _string_pair_is_lossless(original: str, compressed: str) -> bool:
@@ -684,6 +694,7 @@ def _string_pair_is_lossless(original: str, compressed: str) -> bool:
         contains_removal_marker,
         expand_compacted,
         is_compacted,
+        same_json,
     )
 
     if contains_removal_marker(compressed):
@@ -697,11 +708,8 @@ def _string_pair_is_lossless(original: str, compressed: str) -> bool:
         original_obj = _json.loads(original)
     except (ValueError, TypeError):
         return False
-    # Compare CANONICAL JSON, not Python ``==``. ``==`` treats True/1/1.0 as
-    # equal, so a bool<->int or int<->float mis-encode would falsely pass this
-    # check — the last line of defense before densified output is trusted as
-    # lossless. ``sort_keys`` keeps the compare insensitive to object key order
-    # while staying type- and value-exact.
-    return _json.dumps(original_obj, sort_keys=True, ensure_ascii=False) == _json.dumps(
-        decoded, sort_keys=True, ensure_ascii=False
-    )
+    # Exact comparison, not Python ``==``: ``==`` treats True/1/1.0 as equal
+    # and ignores key order, so a bool<->int or int<->float mis-encode, or a
+    # reordered object, would pass the last check before densified output is
+    # trusted as lossless.
+    return same_json(decoded, original_obj)
